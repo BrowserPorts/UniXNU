@@ -60,7 +60,7 @@
 	url = https://github.com/UniXNU/QcomBaseband.git
 [submodule "drivers/WebMetal"]
 	path = drivers/WebMetal
-	url = https://github.com/MovByte/WebMetal.git
+	url = https://github.com/BrowserPorts/WebMetal.git
 [submodule "kits/AirWgsl"]
 	path = kits/AirWgsl
-	url = https://github.com/MovByte/AirWgsl.git
+	url = https://github.com/BrowserPorts/AirWgsl.git
