@@ -1,15 +1,31 @@
 #!/usr/bin/env python3
 """Build WebMetal's guest plugin (drivers/WebMetal/guest) and check it on this Mac.
 
+Inputs the user supplies from their own iPadOS 17.7.11 (21H461) device; WebMetal's repository holds none of them:
+
+  --profile (default $WEBMETAL_PROFILE)
+                               the A10X device profile (WebMetal host/src/format/profile.rs describes it). The plugin's
+                               capability getters are generated from it (guest/gen/profilegetters.py into
+                               guest/Generated/WebMetalProfileGetters.mm), and the host checks compare against it.
+  --agx-texture-formats (default $WEBMETAL_AGX_TEXTURE_FORMATS)
+                               the A10X driver's texture format table in Rust form, for the shim's host executor
+                               (WebMetal host/src/mem/agx/mod.rs).
+  guest/Generated/             in the WebMetal checkout: WebMetalTargetSurface.h, WebMetalTextureFormats.inc, and the
+                               driver bundle's Info.plist and ResourceRules.plist (WebMetal
+                               guest/Plugin/WebMetalSurface.h lists them).
+
+A missing input stops the build with its name.
+
 Outputs, under --out (default build/web-metal-plugin):
 
   ios/AGXMetalA10.bundle       the plugin for iPadOS 17.7 (arm64-apple-ios17.7), ad-hoc signed with 4 KiB pages, with
-                               the names of the A10X driver bundle it replaces: its Info.plist (in binary form, as
-                               Apple's) and its classes are AGXMetalA10's. Its executable is WebMetal, which its
+                               the names of the A10X driver bundle it replaces: its Info.plist (the driver bundle's, in
+                               binary form, as Apple's, with CFBundleExecutable naming WebMetal) and its classes are
+                               AGXMetalA10's. Its executable is WebMetal, which its
                                Info.plist's CFBundleExecutable names: the 21H461 shared cache holds the driver's own
                                executable path, AGXMetalA10.bundle/AGXMetalA10, and dyld loads a path the cache holds
                                from the cache. It is signed with the driver bundle's resource rules
-                               (guest/Plugin/ResourceRules.plist), which seal nothing outside Resources/, so its
+                               (guest/Generated/ResourceRules.plist), which seal nothing outside Resources/, so its
                                CodeResources is the driver bundle's. It is installed in
                                /System/Library/Extensions/AGXMetalA10.bundle, merged with the driver bundle's resources
                                there, and loaded by Metal.framework for the WebMetal accelerator service
@@ -28,11 +44,11 @@ Outputs, under --out (default build/web-metal-plugin):
   macos/WebMetalHostCheck      the host checks (host/WebMetalHostCheck.mm) and expectations.json, their reading of
                                the device profile
 
-Unless --no-check is given, the checks run: registration and the profile comparison twice, with the two sentinel
-values the device profile's extraction gives the kernel-supplied maxBufferLength; strict mode (WEBMETAL_STRICT=1) at
-the first LOUD stub; the refusal of the 21H461-layout shim; the system-client SPI checks; and the guard checks.
+Unless --no-check is given, the checks run: registration and the profile comparison twice, with two sentinel values
+for the kernel-supplied maxBufferLength; strict mode (WEBMETAL_STRICT=1) at the first LOUD stub; the refusal of the
+21H461-layout shim; the system-client SPI checks; and the guard checks.
 --reference also builds the reference harness and runs it on the shim's device. The plugin's surface against the
-target is audited by audit-target-web-metal-surface.py --check --plugin <out>/ios/AGXMetalA10.bundle/WebMetal.
+target is audited with the tooling that makes guest/Generated, on the user's own root.
 """
 import argparse
 import json
@@ -47,12 +63,17 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = 'profile/ipados-17.7.11-21H461-a10x.toml'
-SENTINELS = (0x5e5e1000, 0x7b7b002000)  # the device profile's kernel-input sentinels (profile/webmetal_profile/target.py)
+# Two distinct values for the kernel-supplied maxBufferLength (the profile's [limits_runtime]): the device's limit must
+# follow the value the kernel gives.
+SENTINELS = (0x5e5e1000, 0x7b7b002000)
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--webmetal', type=Path, default=ROOT / 'drivers/WebMetal', help='WebMetal checkout')
 parser.add_argument('--out', type=Path, default=ROOT / 'build/web-metal-plugin', help='output directory')
+parser.add_argument('--profile', type=Path, default=os.environ.get('WEBMETAL_PROFILE'),
+                    help='the A10X device profile (default: $WEBMETAL_PROFILE)')
+parser.add_argument('--agx-texture-formats', type=Path, default=os.environ.get('WEBMETAL_AGX_TEXTURE_FORMATS'),
+                    help="the A10X driver's texture format table in Rust form (default: $WEBMETAL_AGX_TEXTURE_FORMATS)")
 parser.add_argument('--no-check', action='store_true', help='build only')
 parser.add_argument('--reference', action='store_true', help='also run the reference harness on the shim device')
 parser.add_argument('--webgpu-native', default=os.environ.get('WEBGPU_NATIVE'),
@@ -64,6 +85,21 @@ args = parser.parse_args()
 webmetal = args.webmetal.resolve()
 guest = webmetal / 'guest'
 out = args.out.resolve()
+if not args.profile:
+    sys.exit('FAIL: no device profile: give --profile or set WEBMETAL_PROFILE')
+if not args.agx_texture_formats:
+    sys.exit("FAIL: no texture format table: give --agx-texture-formats or set WEBMETAL_AGX_TEXTURE_FORMATS")
+profile_path = args.profile.resolve()
+formats_path = args.agx_texture_formats.resolve()
+for path in (profile_path, formats_path):
+    if not path.is_file():
+        sys.exit(f'FAIL: {path} does not exist')
+# What guest/Generated must hold before the build; WebMetalProfileGetters.mm is generated below from the profile.
+SUPPLIED = ['WebMetalTargetSurface.h', 'WebMetalTextureFormats.inc', 'Info.plist', 'ResourceRules.plist']
+missing = [name for name in SUPPLIED if not (guest / 'Generated' / name).is_file()]
+if missing:
+    sys.exit('FAIL: guest/Generated lacks ' + ', '.join(missing) + ', which are made from the user\'s own root '
+             '(WebMetal guest/Plugin/WebMetalSurface.h)')
 FLAGS = ['-std=c++17', '-fobjc-arc', '-fobjc-arc-exceptions', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-parameter']
 # Every package's sources under guest/, without the generated ones (listed below), the layouts the iOS bundle alone
@@ -71,6 +107,8 @@ FLAGS = ['-std=c++17', '-fobjc-arc', '-fobjc-arc-exceptions', '-O2', '-g', '-Wal
 PLUGIN = sorted(p for p in guest.rglob('*.mm') if p.parent.name not in ('Generated', 'Private') and
                 'host' not in p.relative_to(guest).parts and p.name != 'WebMetalLayoutTarget.mm')
 GENERATED = [guest / 'Generated/WebMetalProfileGetters.mm']
+# WebMetalTextureFormats.inc is included from guest/Generated.
+FLAGS += ['-I', str(guest / 'Generated')]
 FRAMEWORKS = ['-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOKit', '-framework', 'IOSurface',
               '-framework', 'Security']
 
@@ -98,18 +136,19 @@ def compile_ios():
     shutil.rmtree(symbols, ignore_errors=True)
     if (bundle / 'WebMetal.dSYM').exists():
         shutil.move(bundle / 'WebMetal.dSYM', symbols)
-    shutil.copyfile(guest / 'Plugin/Info.plist', bundle / 'Info.plist')
+    shutil.copyfile(guest / 'Generated/Info.plist', bundle / 'Info.plist')
+    run(['plutil', '-replace', 'CFBundleExecutable', '-string', executable.name, bundle / 'Info.plist'])
     run(['plutil', '-convert', 'binary1', bundle / 'Info.plist'])
     info = plistlib.loads((bundle / 'Info.plist').read_bytes())
     if info['CFBundleExecutable'] != executable.name or info['NSPrincipalClass'] != 'AGXPrincipalDevice':
-        sys.exit('FAIL: guest/Plugin/Info.plist does not name the WebMetal executable and AGXPrincipalDevice')
+        sys.exit('FAIL: guest/Generated/Info.plist does not name AGXPrincipalDevice')
     header = executable.read_bytes()[:16]
     if header[:8] != bytes.fromhex('cffaedfe0c000001') or int.from_bytes(header[8:12], 'little') & 0xffffff != 0:
         sys.exit('FAIL: the bundle executable is not an arm64 Mach-O')
     # The driver bundle's resource rules are custom omit rules, which this Mac's codesign takes with a deprecation
     # warning and its strict verification refuses as an obsolete resource envelope; the bundle is verified without it.
     run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', info['CFBundleIdentifier'],
-         '--resource-rules', guest / 'Plugin/ResourceRules.plist', bundle])
+         '--resource-rules', guest / 'Generated/ResourceRules.plist', bundle])
     run(['codesign', '--verify', '--no-strict', bundle])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle], capture_output=True, text=True,
                             check=True).stderr
@@ -154,7 +193,8 @@ def build_executor():
         sys.exit('FAIL: the shim runs the host executor: give --webgpu-native dawn|wgpu-native and --webgpu-native-dir')
     root = args.webgpu_native_dir.resolve()
     target = out / 'cargo'
-    env = dict(os.environ, WEBGPU_NATIVE=args.webgpu_native, WEBGPU_NATIVE_DIR=str(root), CARGO_TARGET_DIR=str(target))
+    env = dict(os.environ, WEBGPU_NATIVE=args.webgpu_native, WEBGPU_NATIVE_DIR=str(root), CARGO_TARGET_DIR=str(target),
+               WEBMETAL_PROFILE=str(profile_path), WEBMETAL_AGX_TEXTURE_FORMATS=str(formats_path))
     run(['cargo', 'build', '--release', '--locked', '--manifest-path', guest / 'Plugin/host/executor/Cargo.toml'],
         env=env)
     link = [target / 'release/libwebmetal_shim_executor.a', '-lc++']
@@ -169,7 +209,7 @@ def build_executor():
 
 def expectations():
     """The device profile's values the host checks compare, with the profile's verdict on this Mac's framework."""
-    text = (webmetal / PROFILE).read_text()
+    text = profile_path.read_text()
     profile = tomllib.loads(text)
     comments, section = {}, None
     for line in text.splitlines():
@@ -205,7 +245,7 @@ def expectations():
                 entry['via'] = via
                 entry['b1'] = argument in profile['queries'][via] and b1(f'queries."{via}"', argument)
             queries.append(entry)
-    return {'profile': PROFILE, 'limits': limits, 'getters': getters, 'queries': queries}
+    return {'profile': str(profile_path), 'limits': limits, 'getters': getters, 'queries': queries}
 
 
 def check():
@@ -252,6 +292,7 @@ def reference():
 
 
 out.mkdir(parents=True, exist_ok=True)
+run([sys.executable, '-B', '-I', webmetal / 'guest/gen/profilegetters.py', '--profile', profile_path])
 compile_ios()
 compile_macos()
 if not args.no_check:
