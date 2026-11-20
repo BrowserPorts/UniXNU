@@ -39,13 +39,48 @@ in `docs/`. Start with
   iPadOS 17.7 as `AGXMetalA10.bundle`, the name of the A10X driver bundle it
   takes the place of, and a macOS test shim that runs the same classes on a
   Mac. Unless told not to, it runs the plugin's checks.
+- **`scripts/audit-target-metal-profile.py`.** Extracts the device profile
+  from your own root, by more than one method, and fails when the methods
+  disagree.
+- **`scripts/audit-target-web-metal-surface.py`.** Derives the plugin's
+  surface from your own root (the selectors each of its classes must carry)
+  into WebMetal's `guest/Generated/`, and audits a built plugin against it.
 
 What this branch adds carries no data taken from the device's system
-software, and neither does WebMetal. The plugin build takes it from you: the A10X device profile, the
-driver's texture format table, and the files WebMetal's `guest/Generated/`
-holds (the plugin's target surface, the format table's C++ form, and the
-driver bundle's `Info.plist` and resource rules). WebMetal's README lists
-them.
+software, and neither does WebMetal. You make it from your own root with the
+scripts above and WebMetal's own tools, and it stays out of Git.
+
+## Making the device data
+
+Each script takes `--help`. They were checked on iPadOS 17.7.11 (21H461) for
+the iPad7,1's A10X, whose names the examples use; the root, its build, the
+driver and its device class are arguments. They need Python 3.11 or newer;
+the profile needs the `unicorn` package (`--python-modules`) and LLVM's
+`llvm-mc` (`--llvm-bin`).
+
+1. The device profile, for `WEBMETAL_PROFILE`:
+
+   ```sh
+   python3 scripts/audit-target-metal-profile.py --root <root> --build 21H461 \
+       --description "iPadOS 17.7.11 (21H461), iPad7,1 (J120AP), A10X" \
+       --driver AGXMetalA10 --device-class AGXA10XDevice \
+       --python-modules <dir> --llvm-bin <dir> --build-dir <dir> --write
+   ```
+
+   It writes `drivers/WebMetal/profile/device-profile.toml` (or `--out`).
+2. The texture format table, for `WEBMETAL_AGX_TEXTURE_FORMATS` and the guest:
+   WebMetal's `profile/webmetal_profile/texture_formats.py` (its README shows
+   the command) writes both forms into `drivers/WebMetal/guest/Generated/`.
+3. The target surface, into `drivers/WebMetal/guest/Generated/`:
+
+   ```sh
+   python3 scripts/audit-target-web-metal-surface.py --root <root> --build 21H461 \
+       --driver-bundle System/Library/Extensions/AGXMetalA10.bundle \
+       --device-class AGXA10XDevice --profile <profile.toml> --write
+   ```
+
+   With `--plugin` naming a built plugin's executable it also audits it and
+   writes `surface.tsv` and the system clients' lists.
 
 ## Building
 
@@ -65,13 +100,17 @@ UniXNU itself builds through the `unixnu` driver, as upstream documents:
 The WebMetal plugin builds on a Mac with Xcode and its iOS SDK:
 
 ```sh
-python3 scripts/build-web-metal-plugin.py --profile <profile.toml> --agx-texture-formats <formats.rs>
+python3 scripts/build-web-metal-plugin.py --profile <profile.toml> --agx-texture-formats <formats.rs> \
+    --driver-bundle <root>/System/Library/Extensions/AGXMetalA10.bundle
 ```
 
 `--profile` and `--agx-texture-formats` (or `WEBMETAL_PROFILE` and
 `WEBMETAL_AGX_TEXTURE_FORMATS`) name the device profile and the texture format
-table, and `drivers/WebMetal/guest/Generated/` must hold the rest; the script
-stops, naming what is missing, without them. It writes
+table, `--driver-bundle` the driver bundle in your root, whose `Info.plist` and
+resource rules the plugin takes, and `drivers/WebMetal/guest/Generated/` must
+hold the target surface and the format table's C++ form; the script stops,
+naming what is missing, without them. It generates the profile's getters and
+the encoder records itself. It writes
 `build/web-metal-plugin/ios/AGXMetalA10.bundle` and the macOS test shim
 beside it. `--out` names another directory, `--no-check` builds only,
 and `--webgpu-native` and `--webgpu-native-dir` (or `WEBGPU_NATIVE` and

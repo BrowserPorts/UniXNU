@@ -7,12 +7,16 @@ Inputs the user supplies from their own iPadOS 17.7.11 (21H461) device; WebMetal
                                the A10X device profile (WebMetal host/src/format/profile.rs describes it). The plugin's
                                capability getters are generated from it (guest/gen/profilegetters.py into
                                guest/Generated/WebMetalProfileGetters.mm), and the host checks compare against it.
+                               The encoder records (guest/Commands/WebMetalEncoderRecords.mm) are generated from
+                               guest/Generated's target surface by guest/Commands/gen/encodergen.py.
   --agx-texture-formats (default $WEBMETAL_AGX_TEXTURE_FORMATS)
                                the A10X driver's texture format table in Rust form, for the shim's host executor
                                (WebMetal host/src/mem/agx/mod.rs).
-  guest/Generated/             in the WebMetal checkout: WebMetalTargetSurface.h, WebMetalTextureFormats.inc, and the
-                               driver bundle's Info.plist and ResourceRules.plist (WebMetal
-                               guest/Plugin/WebMetalSurface.h lists them).
+  --driver-bundle              the Metal driver bundle the plugin replaces, in the user's root (for example
+                               <root>/System/Library/Extensions/AGXMetalA10.bundle): the plugin takes its Info.plist and
+                               the resource rules of its _CodeSignature/CodeResources.
+  guest/Generated/             in the WebMetal checkout: WebMetalTargetSurface.h (scripts/audit-target-web-metal-surface.py)
+                               and WebMetalTextureFormats.inc (WebMetal profile/webmetal_profile/texture_formats.py).
 
 A missing input stops the build with its name.
 
@@ -25,7 +29,7 @@ Outputs, under --out (default build/web-metal-plugin):
                                Info.plist's CFBundleExecutable names: the 21H461 shared cache holds the driver's own
                                executable path, AGXMetalA10.bundle/AGXMetalA10, and dyld loads a path the cache holds
                                from the cache. It is signed with the driver bundle's resource rules
-                               (guest/Generated/ResourceRules.plist), which seal nothing outside Resources/, so its
+                               (the rules of its CodeResources), which seal nothing outside Resources/, so its
                                CodeResources is the driver bundle's. It is installed in
                                /System/Library/Extensions/AGXMetalA10.bundle, merged with the driver bundle's resources
                                there, and loaded by Metal.framework for the WebMetal accelerator service
@@ -70,6 +74,8 @@ SENTINELS = (0x5e5e1000, 0x7b7b002000)
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--webmetal', type=Path, default=ROOT / 'drivers/WebMetal', help='WebMetal checkout')
 parser.add_argument('--out', type=Path, default=ROOT / 'build/web-metal-plugin', help='output directory')
+parser.add_argument('--driver-bundle', type=Path, required=True,
+                    help="the Metal driver bundle the plugin replaces, in the user's root")
 parser.add_argument('--profile', type=Path, default=os.environ.get('WEBMETAL_PROFILE'),
                     help='the A10X device profile (default: $WEBMETAL_PROFILE)')
 parser.add_argument('--agx-texture-formats', type=Path, default=os.environ.get('WEBMETAL_AGX_TEXTURE_FORMATS'),
@@ -95,11 +101,18 @@ for path in (profile_path, formats_path):
     if not path.is_file():
         sys.exit(f'FAIL: {path} does not exist')
 # What guest/Generated must hold before the build; WebMetalProfileGetters.mm is generated below from the profile.
-SUPPLIED = ['WebMetalTargetSurface.h', 'WebMetalTextureFormats.inc', 'Info.plist', 'ResourceRules.plist']
+SUPPLIED = ['WebMetalTargetSurface.h', 'WebMetalTextureFormats.inc', 'WebMetalCompilerSelectors.inc']
 missing = [name for name in SUPPLIED if not (guest / 'Generated' / name).is_file()]
 if missing:
     sys.exit('FAIL: guest/Generated lacks ' + ', '.join(missing) + ', which are made from the user\'s own root '
              '(WebMetal guest/Plugin/WebMetalSurface.h)')
+driver_bundle = args.driver_bundle.resolve()
+for name in ('Info.plist', '_CodeSignature/CodeResources'):
+    if not (driver_bundle / name).is_file():
+        sys.exit(f'FAIL: {driver_bundle} has no {name}; --driver-bundle names the driver bundle in the root')
+# The encoder records' signatures come from the target surface, so they are generated here (WebMetal
+# guest/Commands/gen/encodergen.py) rather than committed.
+subprocess.run([sys.executable, '-B', '-I', str(guest / 'Commands/gen/encodergen.py')], check=True)
 FLAGS = ['-std=c++17', '-fobjc-arc', '-fobjc-arc-exceptions', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-parameter']
 # Every package's sources under guest/, without the generated ones (listed below), the layouts the iOS bundle alone
@@ -136,19 +149,23 @@ def compile_ios():
     shutil.rmtree(symbols, ignore_errors=True)
     if (bundle / 'WebMetal.dSYM').exists():
         shutil.move(bundle / 'WebMetal.dSYM', symbols)
-    shutil.copyfile(guest / 'Generated/Info.plist', bundle / 'Info.plist')
+    shutil.copyfile(driver_bundle / 'Info.plist', bundle / 'Info.plist')
     run(['plutil', '-replace', 'CFBundleExecutable', '-string', executable.name, bundle / 'Info.plist'])
     run(['plutil', '-convert', 'binary1', bundle / 'Info.plist'])
     info = plistlib.loads((bundle / 'Info.plist').read_bytes())
     if info['CFBundleExecutable'] != executable.name or info['NSPrincipalClass'] != 'AGXPrincipalDevice':
-        sys.exit('FAIL: guest/Generated/Info.plist does not name AGXPrincipalDevice')
+        sys.exit(f'FAIL: {driver_bundle}/Info.plist does not name AGXPrincipalDevice')
     header = executable.read_bytes()[:16]
     if header[:8] != bytes.fromhex('cffaedfe0c000001') or int.from_bytes(header[8:12], 'little') & 0xffffff != 0:
         sys.exit('FAIL: the bundle executable is not an arm64 Mach-O')
     # The driver bundle's resource rules are custom omit rules, which this Mac's codesign takes with a deprecation
     # warning and its strict verification refuses as an obsolete resource envelope; the bundle is verified without it.
+    # The resource rules are the driver bundle's: the rules and rules2 of its CodeResources.
+    seal = plistlib.loads((driver_bundle / '_CodeSignature/CodeResources').read_bytes())
+    rules = out / 'ios/ResourceRules.plist'
+    rules.write_bytes(plistlib.dumps({key: seal[key] for key in ('rules', 'rules2') if key in seal}))
     run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', info['CFBundleIdentifier'],
-         '--resource-rules', guest / 'Generated/ResourceRules.plist', bundle])
+         '--resource-rules', rules, bundle])
     run(['codesign', '--verify', '--no-strict', bundle])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle], capture_output=True, text=True,
                             check=True).stderr
