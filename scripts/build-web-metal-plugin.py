@@ -12,6 +12,9 @@ Inputs the user supplies from their own iPadOS 17.7.11 (21H461) device; WebMetal
   --agx-texture-formats (default $WEBMETAL_AGX_TEXTURE_FORMATS)
                                the A10X driver's texture format table in Rust form, for the shim's host executor
                                (WebMetal host/src/mem/agx/mod.rs).
+  --airwgsl-intrinsics (default $AIRWGSL_INTRINSICS)
+                               the target Metal compiler's intrinsic table (AirWgsl build.rs), required when building
+                               the macOS shim's host executor.
   --driver-bundle              the Metal driver bundle the plugin replaces, in the user's root (for example
                                <root>/System/Library/Extensions/AGXMetalA10.bundle): the plugin takes its Info.plist and
                                the resource rules of its _CodeSignature/CodeResources.
@@ -71,35 +74,58 @@ ROOT = Path(__file__).resolve().parents[1]
 # follow the value the kernel gives.
 SENTINELS = (0x5e5e1000, 0x7b7b002000)
 
+def env_path(name):
+    value = os.environ.get(name, '').strip()
+    return Path(value) if value else None
+
+
+def env_str(name):
+    value = os.environ.get(name, '').strip()
+    return value or None
+
+
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--webmetal', type=Path, default=ROOT / 'drivers/WebMetal', help='WebMetal checkout')
 parser.add_argument('--out', type=Path, default=ROOT / 'build/web-metal-plugin', help='output directory')
 parser.add_argument('--driver-bundle', type=Path, required=True,
                     help="the Metal driver bundle the plugin replaces, in the user's root")
-parser.add_argument('--profile', type=Path, default=os.environ.get('WEBMETAL_PROFILE'),
+parser.add_argument('--profile', type=Path, default=env_path('WEBMETAL_PROFILE'),
                     help='the A10X device profile (default: $WEBMETAL_PROFILE)')
-parser.add_argument('--agx-texture-formats', type=Path, default=os.environ.get('WEBMETAL_AGX_TEXTURE_FORMATS'),
+parser.add_argument('--agx-texture-formats', type=Path, default=env_path('WEBMETAL_AGX_TEXTURE_FORMATS'),
                     help="the A10X driver's texture format table in Rust form (default: $WEBMETAL_AGX_TEXTURE_FORMATS)")
-parser.add_argument('--no-check', action='store_true', help='build only')
+parser.add_argument('--airwgsl-intrinsics', type=Path, default=env_path('AIRWGSL_INTRINSICS'),
+                    help='the AirWgsl intrinsic table TOML (default: $AIRWGSL_INTRINSICS)')
+parser.add_argument('--airwgsl', type=Path, default=None,
+                    help='optional local AirWgsl checkout to patch into the shim executor build')
+parser.add_argument('--no-check', action='store_true', help='build only (skips macOS shim if --webgpu-native is unset)')
 parser.add_argument('--reference', action='store_true', help='also run the reference harness on the shim device')
-parser.add_argument('--webgpu-native', default=os.environ.get('WEBGPU_NATIVE'),
+parser.add_argument('--webgpu-native', default=env_str('WEBGPU_NATIVE'),
                     help="the shim executor's WebGPU implementation: dawn or wgpu-native (default: $WEBGPU_NATIVE)")
-parser.add_argument('--webgpu-native-dir', type=Path, default=os.environ.get('WEBGPU_NATIVE_DIR'),
+parser.add_argument('--webgpu-native-dir', type=Path, default=env_path('WEBGPU_NATIVE_DIR'),
                     help='its install root, with include/webgpu/webgpu.h and lib/ (default: $WEBGPU_NATIVE_DIR)')
 args = parser.parse_args()
 
 webmetal = args.webmetal.resolve()
 guest = webmetal / 'guest'
 out = args.out.resolve()
+build_macos = (not args.no_check) or args.reference or bool(args.webgpu_native) or bool(args.webgpu_native_dir)
 if not args.profile:
     sys.exit('FAIL: no device profile: give --profile or set WEBMETAL_PROFILE')
-if not args.agx_texture_formats:
-    sys.exit("FAIL: no texture format table: give --agx-texture-formats or set WEBMETAL_AGX_TEXTURE_FORMATS")
 profile_path = args.profile.resolve()
-formats_path = args.agx_texture_formats.resolve()
-for path in (profile_path, formats_path):
-    if not path.is_file():
-        sys.exit(f'FAIL: {path} does not exist')
+if not profile_path.is_file():
+    sys.exit(f'FAIL: {profile_path} does not exist')
+formats_path = None
+intrinsics_path = None
+if build_macos:
+    if not args.agx_texture_formats:
+        sys.exit("FAIL: no texture format table: give --agx-texture-formats or set WEBMETAL_AGX_TEXTURE_FORMATS")
+    if not args.airwgsl_intrinsics:
+        sys.exit('FAIL: no AirWgsl intrinsic table: give --airwgsl-intrinsics or set AIRWGSL_INTRINSICS')
+    formats_path = args.agx_texture_formats.resolve()
+    intrinsics_path = args.airwgsl_intrinsics.resolve()
+    for path in (formats_path, intrinsics_path):
+        if not path.is_file():
+            sys.exit(f'FAIL: {path} does not exist')
 # What guest/Generated must hold before the build; WebMetalProfileGetters.mm is generated below from the profile.
 SUPPLIED = ['WebMetalTargetSurface.h', 'WebMetalTextureFormats.inc', 'WebMetalCompilerSelectors.inc']
 missing = [name for name in SUPPLIED if not (guest / 'Generated' / name).is_file()]
@@ -153,8 +179,11 @@ def compile_ios():
     run(['plutil', '-replace', 'CFBundleExecutable', '-string', executable.name, bundle / 'Info.plist'])
     run(['plutil', '-convert', 'binary1', bundle / 'Info.plist'])
     info = plistlib.loads((bundle / 'Info.plist').read_bytes())
-    if info['CFBundleExecutable'] != executable.name or info['NSPrincipalClass'] != 'AGXPrincipalDevice':
+    if info.get('CFBundleExecutable') != executable.name or info.get('NSPrincipalClass') != 'AGXPrincipalDevice':
         sys.exit(f'FAIL: {driver_bundle}/Info.plist does not name AGXPrincipalDevice')
+    bundle_id = info.get('CFBundleIdentifier')
+    if not bundle_id:
+        sys.exit(f'FAIL: {driver_bundle}/Info.plist has no CFBundleIdentifier')
     header = executable.read_bytes()[:16]
     if header[:8] != bytes.fromhex('cffaedfe0c000001') or int.from_bytes(header[8:12], 'little') & 0xffffff != 0:
         sys.exit('FAIL: the bundle executable is not an arm64 Mach-O')
@@ -164,7 +193,7 @@ def compile_ios():
     seal = plistlib.loads((driver_bundle / '_CodeSignature/CodeResources').read_bytes())
     rules = out / 'ios/ResourceRules.plist'
     rules.write_bytes(plistlib.dumps({key: seal[key] for key in ('rules', 'rules2') if key in seal}))
-    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', info['CFBundleIdentifier'],
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', bundle_id,
          '--resource-rules', rules, bundle])
     run(['codesign', '--verify', '--no-strict', bundle])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle], capture_output=True, text=True,
@@ -194,12 +223,15 @@ def compile_macos():
              '-install_name', '@rpath/' + name, '-o', macos / name])
     run([*host, guest / 'Plugin/host/WebMetalHostCheck.mm', '-framework', 'Foundation', '-framework', 'Metal',
          '-o', macos / 'WebMetalHostCheck'])
-    if (guest / 'SPI/host/WebMetalSPICheck.mm').exists():
-        run([*host, guest / 'SPI/host/WebMetalSPICheck.mm', '-framework', 'Foundation', '-framework', 'Metal',
-             '-o', macos / 'WebMetalSPICheck'])
-    if (guest / 'Plugin/host/WebMetalGuardCheck.mm').exists():
-        run([*host, guest / 'Plugin/host/WebMetalGuardCheck.mm', guest / 'Plugin/WebMetalGuard.mm', '-framework',
-             'Foundation', '-o', macos / 'WebMetalGuardCheck'])
+    spi_check = guest / 'SPI/host/WebMetalSPICheck.mm'
+    guard_check = guest / 'Plugin/host/WebMetalGuardCheck.mm'
+    for required in (spi_check, guard_check):
+        if not required.is_file():
+            sys.exit(f'FAIL: missing required host check source {required}')
+    run([*host, spi_check, '-framework', 'Foundation', '-framework', 'Metal',
+         '-o', macos / 'WebMetalSPICheck'])
+    run([*host, guard_check, guest / 'Plugin/WebMetalGuard.mm', '-framework',
+         'Foundation', '-o', macos / 'WebMetalGuardCheck'])
     (macos / 'expectations.json').write_text(json.dumps(expectations(), indent=1) + '\n')
     print(f'built {macos}')
 
@@ -211,9 +243,17 @@ def build_executor():
     root = args.webgpu_native_dir.resolve()
     target = out / 'cargo'
     env = dict(os.environ, WEBGPU_NATIVE=args.webgpu_native, WEBGPU_NATIVE_DIR=str(root), CARGO_TARGET_DIR=str(target),
-               WEBMETAL_PROFILE=str(profile_path), WEBMETAL_AGX_TEXTURE_FORMATS=str(formats_path))
-    run(['cargo', 'build', '--release', '--locked', '--manifest-path', guest / 'Plugin/host/executor/Cargo.toml'],
-        env=env)
+               WEBMETAL_PROFILE=str(profile_path), WEBMETAL_AGX_TEXTURE_FORMATS=str(formats_path),
+               AIRWGSL_INTRINSICS=str(intrinsics_path))
+    cmd = ['cargo', 'build', '--release', '--manifest-path', guest / 'Plugin/host/executor/Cargo.toml']
+    if args.airwgsl:
+        airwgsl_path = args.airwgsl.resolve()
+        if not (airwgsl_path / 'Cargo.toml').is_file():
+            sys.exit(f'FAIL: {airwgsl_path} is not an AirWgsl checkout')
+        cmd += ['--config', f'patch."https://github.com/BrowserPorts/AirWgsl".airwgsl.path="{airwgsl_path}"']
+    else:
+        cmd.append('--locked')
+    run(cmd, env=env)
     link = [target / 'release/libwebmetal_shim_executor.a', '-lc++']
     if args.webgpu_native == 'dawn':
         # rustc bundles Dawn's static library into the executor's; the frameworks are those of Dawn's exported CMake
@@ -277,10 +317,8 @@ def check():
         sys.exit(f'FAIL: strict mode did not abort at the first LOUD stub (status {strict.returncode}):\n{strict.stdout}{strict.stderr}')
     print(f'PASS: under WEBMETAL_STRICT=1 the first LOUD stub reports and aborts: {line}')
     run([tool, 'refuse', macos / 'libWebMetalHostShim-21H461.dylib'])
-    if (macos / 'WebMetalSPICheck').exists():
-        run([macos / 'WebMetalSPICheck', shim])
-    if (macos / 'WebMetalGuardCheck').exists():
-        run([macos / 'WebMetalGuardCheck'])
+    run([macos / 'WebMetalSPICheck', shim])
+    run([macos / 'WebMetalGuardCheck'])
 
 
 def reference():
@@ -291,11 +329,14 @@ def reference():
     shim = out / 'macos/libWebMetalHostShim.dylib'
     cases = [line.split('\t')[0] for line in subprocess.check_output([build / 'wmref', 'list'], text=True).splitlines()
              if line.startswith('device.')]
+    if not cases:
+        sys.exit('FAIL: the reference harness listed 0 device.* cases')
     outcomes = {}
     for case in cases:
         result = subprocess.run([build / 'wmref', 'case', '--case', case, '--device', f'provider:{shim}'],
                                 capture_output=True, text=True)
-        end = json.loads(result.stdout.strip().splitlines()[-1]) if result.stdout.strip() else {}
+        lines = result.stdout.strip().splitlines()
+        end = json.loads(lines[-1]) if lines else {}
         status, message = end.get('status'), end.get('message', '')
         loud = status == 'harness-error' and message.startswith('uncaught WebMetalNotImplemented: ')
         if end.get('kind') != 'end' or not (status in ('ok', 'unsupported') or loud):
@@ -303,15 +344,19 @@ def reference():
                      f'{result.stdout}{result.stderr}')
         outcomes[case] = 'LOUD ' + message.split(': ', 2)[1] if loud else status
         print(f'{case:32} {outcomes[case]}')
+    ok_count = sum(v == 'ok' for v in outcomes.values())
+    if ok_count == 0:
+        sys.exit(f'FAIL: 0 of {len(cases)} reference device cases succeeded on the shim device')
     print(f'PASS: the reference harness runs its {len(cases)} device cases on the device through its provider path: '
-          f'{sum(v == "ok" for v in outcomes.values())} ok, {sum(v == "unsupported" for v in outcomes.values())} '
+          f'{ok_count} ok, {sum(v == "unsupported" for v in outcomes.values())} '
           f'unsupported, {sum(v.startswith("LOUD") for v in outcomes.values())} stopped at a LOUD stub')
 
 
 out.mkdir(parents=True, exist_ok=True)
 run([sys.executable, '-B', '-I', webmetal / 'guest/gen/profilegetters.py', '--profile', profile_path])
 compile_ios()
-compile_macos()
+if build_macos:
+    compile_macos()
 if not args.no_check:
     check()
 if args.reference:
