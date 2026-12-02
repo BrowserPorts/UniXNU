@@ -100,23 +100,29 @@ UniXNU itself builds through the `unixnu` driver, as upstream documents:
 The WebMetal plugin builds on a Mac with Xcode and its iOS SDK:
 
 ```sh
-python3 scripts/build-web-metal-plugin.py --profile <profile.toml> --agx-texture-formats <formats.rs> \
-    --driver-bundle <root>/System/Library/Extensions/AGXMetalA10.bundle
+python3 scripts/build-web-metal-plugin.py \
+    --profile <profile.toml> \
+    --agx-texture-formats <formats.rs> \
+    --airwgsl-intrinsics <intrinsics.toml> \
+    --driver-bundle <root>/System/Library/Extensions/AGXMetalA10.bundle \
+    --webgpu-native dawn --webgpu-native-dir <dawn-install-root>
 ```
 
-`--profile` and `--agx-texture-formats` (or `WEBMETAL_PROFILE` and
-`WEBMETAL_AGX_TEXTURE_FORMATS`) name the device profile and the texture format
-table, `--driver-bundle` the driver bundle in your root, whose `Info.plist` and
-resource rules the plugin takes, and `drivers/WebMetal/guest/Generated/` must
-hold the target surface and the format table's C++ form; the script stops,
-naming what is missing, without them. It generates the profile's getters and
-the encoder records itself. It writes
-`build/web-metal-plugin/ios/AGXMetalA10.bundle` and the macOS test shim
-beside it. `--out` names another directory, `--no-check` builds only,
-and `--webgpu-native` and `--webgpu-native-dir` (or `WEBGPU_NATIVE` and
-`WEBGPU_NATIVE_DIR`) name the WebGPU implementation the shim's executor runs
-on: `dawn` or `wgpu-native`, and its install root. The script's header lists
-every output.
+`--profile`, `--agx-texture-formats`, and `--airwgsl-intrinsics` (or
+`WEBMETAL_PROFILE`, `WEBMETAL_AGX_TEXTURE_FORMATS`, and `AIRWGSL_INTRINSICS`)
+name the device profile, the texture format table, and the AirWgsl intrinsic
+table; `--driver-bundle` names the driver bundle in your root, whose
+`Info.plist` and resource rules the plugin takes; and
+`drivers/WebMetal/guest/Generated/` must hold `WebMetalTargetSurface.h`,
+`WebMetalTextureFormats.inc`, and `WebMetalCompilerSelectors.inc`. The script
+stops, naming what is missing, without them. It generates the profile's getters
+and the encoder records itself. It writes
+`build/web-metal-plugin/ios/AGXMetalA10.bundle` and the macOS test shim beside
+it. `--out` names another directory, `--no-check` builds only (and builds the
+iOS bundle alone if `--webgpu-native` is unset), and `--webgpu-native` and
+`--webgpu-native-dir` (or `WEBGPU_NATIVE` and `WEBGPU_NATIVE_DIR`) name the
+WebGPU implementation the shim's executor runs on: `dawn` or `wgpu-native`, and
+its install root. The script's header lists every output.
 
 ## Using the plugin
 

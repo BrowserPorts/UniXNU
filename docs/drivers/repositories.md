@@ -10,6 +10,8 @@ These repositories are maintained in the UniXNU organization.
 | --- | --- | --- | --- |
 | Adreno740 | [UniXNU/Adreno740](https://github.com/UniXNU/Adreno740) | XNU GPU | [Adreno740](/drivers/adreno740) |
 | AdrenoMetal | [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) | XNU Metal frontend | [AdrenoMetal](/drivers/adreno-metal) |
+| WebMetal | [BrowserPorts/WebMetal](https://github.com/BrowserPorts/WebMetal) | Metal on WebGPU | [WebMetal](/drivers/web-metal) |
+| AirWgsl | [BrowserPorts/AirWgsl](https://github.com/BrowserPorts/AirWgsl) | AIR to WGSL compiler kit | [AirWgsl](/drivers/air-wgsl) |
 | ShengUfs | [UniXNU/ShengUfs](https://github.com/UniXNU/ShengUfs) | XNU storage | [ShengUfs](/drivers/sheng-ufs) |
 | ShengHidInput | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) | XNU input | [ShengHidInput](/drivers/sheng-hid-input) |
 | RamBlock | [UniXNU/RamBlock](https://github.com/UniXNU/RamBlock) | XNU storage | [RamBlock](/drivers/ram-block) |
